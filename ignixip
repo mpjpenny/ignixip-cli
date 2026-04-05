@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""
+ignixip — IP intelligence from the command line
+https://ignixip.com
+
+Usage:
+    ignixip 8.8.8.8                    # Quick lookup
+    ignixip 8.8.8.8 1.1.1.1 9.9.9.9   # Multiple IPs
+    ignixip --bulk suspicious.txt       # Bulk from file
+    ignixip --bulk suspicious.txt -o csv  # Export as CSV
+    ignixip --self                      # Look up your own IP
+    ignixip --register you@email.com   # Register for bulk lookups
+"""
+
+import sys
+import json
+import argparse
+import re
+import os
+import socket
+import urllib.request
+import urllib.error
+import urllib.parse
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+TOOLS_API = "https://tools.ignixip.com"
+CONFIG_DIR = Path.home() / ".ignixip"
+TOKEN_FILE = CONFIG_DIR / "token"
+
+# ── Colours ──────────────────────────────────────────────────────────────────
+class C:
+    RED = "\033[91m"
+    GREEN = "\033[92m"
+    AMBER = "\033[93m"
+    BLUE = "\033[94m"
+    DIM = "\033[90m"
+    BOLD = "\033[1m"
+    RESET = "\033[0m"
+
+    @staticmethod
+    def disable():
+        C.RED = C.GREEN = C.AMBER = C.BLUE = C.DIM = C.BOLD = C.RESET = ""
+
+def risk_color(label):
+    if label in ("High", "Critical"):
+        return C.RED
+    elif label == "Medium":
+        return C.AMBER
+    return C.GREEN
+
+# ── Config ───────────────────────────────────────────────────────────────────
+def save_token(token):
+    CONFIG_DIR.mkdir(exist_ok=True)
+    TOKEN_FILE.write_text(token)
+
+def load_token():
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text().strip()
+    return None
+
+def clear_token():
+    if TOKEN_FILE.exists():
+        TOKEN_FILE.unlink()
+
+# ── API helpers ──────────────────────────────────────────────────────────────
+def api_get(url, token=None):
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            return json.loads(body)
+        except:
+            return {"error": f"HTTP {e.code}: {body[:200]}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+def api_post(url, data, token=None):
+    payload = json.dumps(data).encode()
+    req = urllib.request.Request(url, data=payload, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            return json.loads(body)
+        except:
+            return {"error": f"HTTP {e.code}: {body[:200]}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+# ── IP validation ────────────────────────────────────────────────────────────
+def is_valid_ip(ip):
+    return bool(re.match(r"^(\d{1,3}\.){3}\d{1,3}$", ip)) and all(0 <= int(p) <= 255 for p in ip.split("."))
+
+def extract_ips(text):
+    matches = re.findall(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", text)
+    seen = set()
+    valid = []
+    for ip in matches:
+        if ip not in seen and is_valid_ip(ip):
+            seen.add(ip)
+            valid.append(ip)
+    return valid
+
+# ── Single IP lookup (client-side, no auth needed) ───────────────────────────
+def lookup_single(ip):
+    """Look up a single IP using public APIs"""
+    result = {"ip": ip}
+
+    # ipinfo.io
+    data = api_get(f"https://ipinfo.io/{ip}/json")
+    if data and not data.get("error"):
+        result["country"] = data.get("country", "")
+        result["region"] = data.get("region", "")
+        result["city"] = data.get("city", "")
+        result["org"] = data.get("org", "")
+        result["hostname"] = data.get("hostname", "")
+        result["loc"] = data.get("loc", "")
+        result["timezone"] = data.get("timezone", "")
+
+    # Hosting detection
+    org = result.get("org", "")
+    result["is_hosting"] = bool(re.search(
+        r"hosting|cloud|datacenter|data center|server|hetzner|aws|amazon|azure|microsoft|digital.ocean|vultr|linode|ovh|contabo|scaleway|google|cloudflare|akamai|fastly|cdn",
+        org, re.IGNORECASE
+    ))
+
+    # DNSBL checks (quick — 6 lists)
+    reversed_ip = ".".join(ip.split(".")[::-1])
+    dnsbl_lists = [
+        ("Spamhaus ZEN", "zen.spamhaus.org"),
+        ("Barracuda", "b.barracudacentral.org"),
+        ("SpamCop", "bl.spamcop.net"),
+        ("SORBS", "spam.dnsbl.sorbs.net"),
+        ("UCEPROTECT", "dnsbl-1.uceprotect.net"),
+        ("NordSpam", "combined.nerd.dk"),
+    ]
+    bl_count = 0
+    bl_names = []
+    for name, host in dnsbl_lists:
+        try:
+            socket.setdefaulttimeout(3)
+            socket.gethostbyname(f"{reversed_ip}.{host}")
+            bl_count += 1
+            bl_names.append(name)
+        except (socket.gaierror, socket.timeout):
+            pass
+
+    result["blacklist_count"] = bl_count
+    result["blacklist_names"] = bl_names
+
+    # Risk score
+    score = 0
+    if bl_count >= 3:
+        score += 30
+    elif bl_count >= 1:
+        score += 15
+    if result["is_hosting"]:
+        score += 5
+    if score > 100:
+        score = 100
+
+    if score >= 70:
+        result["risk_label"] = "Critical"
+    elif score >= 40:
+        result["risk_label"] = "High"
+    elif score >= 16:
+        result["risk_label"] = "Medium"
+    else:
+        result["risk_label"] = "Low"
+    result["risk_score"] = score
+
+    return result
+
+# ── Display ──────────────────────────────────────────────────────────────────
+def print_single(r, verbose=False):
+    ip = r.get("ip", "?")
+    risk = r.get("risk_label", "?")
+    score = r.get("risk_score", 0)
+    rc = risk_color(risk)
+    country = r.get("country", "?")
+    city = r.get("city", "")
+    org = r.get("org", "—")
+    hostname = r.get("hostname", "")
+    bl_count = r.get("blacklist_count", 0)
+    bl_names = r.get("blacklist_names", [])
+    ip_type = "Hosting/DC" if r.get("is_hosting") else "Residential"
+
+    print(f"\n{C.BOLD}{ip}{C.RESET}")
+    print(f"  Risk:       {rc}{C.BOLD}{risk} ({score}){C.RESET}")
+    print(f"  Location:   {city}, {country}" if city else f"  Location:   {country}")
+    print(f"  Org:        {C.DIM}{org}{C.RESET}")
+    if hostname:
+        print(f"  Hostname:   {C.DIM}{hostname}{C.RESET}")
+    print(f"  Type:       {ip_type}")
+
+    if bl_count > 0:
+        print(f"  Blacklists: {C.RED}{bl_count} listed ({', '.join(bl_names)}){C.RESET}")
+    else:
+        print(f"  Blacklists: {C.GREEN}Clean{C.RESET}")
+
+    if verbose:
+        print(f"  Region:     {r.get('region', '—')}")
+        print(f"  Timezone:   {r.get('timezone', '—')}")
+        print(f"  Coords:     {r.get('loc', '—')}")
+
+    print(f"  Full report: {C.BLUE}https://ignixip.com/?tab=ip&ip={ip}{C.RESET}")
+
+def print_table(results):
+    # Header
+    print(f"\n{'IP':<18} {'RISK':<10} {'SCORE':>5}  {'COUNTRY':<4} {'ORG':<30} {'BLACKLISTS':<12} {'TYPE':<12}")
+    print("─" * 95)
+
+    for r in results:
+        ip = r.get("ip", "?")
+        risk = r.get("risk_label", "?")
+        score = r.get("risk_score", 0)
+        rc = risk_color(risk)
+        country = r.get("country", "?")
+        org = (r.get("org", "—") or "—")[:28]
+        bl = r.get("blacklist_count", 0)
+        bl_text = f"{bl} listed" if bl > 0 else "Clean"
+        bl_c = C.RED if bl > 0 else C.GREEN
+        ip_type = "Hosting" if r.get("is_hosting") else "Residential"
+
+        print(f"{ip:<18} {rc}{risk:<10}{C.RESET} {score:>5}  {country:<4} {C.DIM}{org:<30}{C.RESET} {bl_c}{bl_text:<12}{C.RESET} {ip_type}")
+
+    # Summary
+    total = len(results)
+    high = sum(1 for r in results if r.get("risk_label") in ("High", "Critical"))
+    med = sum(1 for r in results if r.get("risk_label") == "Medium")
+    low = total - high - med
+    bl_total = sum(1 for r in results if r.get("blacklist_count", 0) > 0)
+
+    print("─" * 95)
+    print(f"  {C.BOLD}{total}{C.RESET} IPs checked  "
+          f"{C.RED}{high} high{C.RESET}  "
+          f"{C.AMBER}{med} medium{C.RESET}  "
+          f"{C.GREEN}{low} low{C.RESET}  "
+          f"{C.RED if bl_total else C.GREEN}{bl_total} blacklisted{C.RESET}")
+
+def export_csv(results, filename):
+    lines = ["IP,Risk,Score,Country,Region,City,Organisation,Blacklists,Blacklist Names,Type"]
+    for r in results:
+        org = (r.get("org", "") or "").replace('"', '""')
+        bl_names = "; ".join(r.get("blacklist_names", []))
+        lines.append(",".join([
+            r.get("ip", ""),
+            r.get("risk_label", ""),
+            str(r.get("risk_score", 0)),
+            r.get("country", ""),
+            r.get("region", ""),
+            r.get("city", ""),
+            f'"{org}"',
+            str(r.get("blacklist_count", 0)),
+            f'"{bl_names}"',
+            "Hosting" if r.get("is_hosting") else "Residential"
+        ]))
+    Path(filename).write_text("\n".join(lines))
+    print(f"\n{C.GREEN}Exported to {filename}{C.RESET}")
+
+def export_json(results, filename):
+    Path(filename).write_text(json.dumps(results, indent=2))
+    print(f"\n{C.GREEN}Exported to {filename}{C.RESET}")
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+def cmd_lookup(ips, verbose=False):
+    for ip in ips:
+        if not is_valid_ip(ip):
+            print(f"{C.RED}Invalid IP: {ip}{C.RESET}")
+            continue
+        result = lookup_single(ip)
+        print_single(result, verbose)
+
+def cmd_bulk(filepath, output_format=None, output_file=None):
+    token = load_token()
+    path = Path(filepath)
+
+    if not path.exists():
+        print(f"{C.RED}File not found: {filepath}{C.RESET}")
+        sys.exit(1)
+
+    text = path.read_text()
+    ips = extract_ips(text)
+
+    if not ips:
+        print(f"{C.RED}No valid IP addresses found in {filepath}{C.RESET}")
+        sys.exit(1)
+
+    print(f"Found {C.BOLD}{len(ips)}{C.RESET} unique IPs in {filepath}")
+
+    if len(ips) <= 3 or not token:
+        # Small batch or no auth — do locally
+        if len(ips) > 3 and not token:
+            print(f"{C.AMBER}No account — looking up locally (slower). Register with: ignixip --register you@email.com{C.RESET}")
+        results = []
+        for i, ip in enumerate(ips):
+            sys.stdout.write(f"\r  Checking {i+1}/{len(ips)}...")
+            sys.stdout.flush()
+            results.append(lookup_single(ip))
+        print()
+    else:
+        # Use bulk API
+        if len(ips) > 25:
+            print(f"{C.AMBER}Limiting to first 25 IPs (free tier){C.RESET}")
+            ips = ips[:25]
+        print(f"  Using bulk API...")
+        data = api_post(f"{TOOLS_API}/bulk-lookup", {"ips": ips}, token)
+        if data.get("error"):
+            if "401" in str(data["error"]) or "expired" in str(data.get("error", "")):
+                print(f"{C.RED}Session expired — register again with: ignixip --register you@email.com{C.RESET}")
+                clear_token()
+            else:
+                print(f"{C.RED}Error: {data['error']}{C.RESET}")
+            sys.exit(1)
+        results = data.get("results", [])
+        if data.get("invalid"):
+            print(f"{C.AMBER}  Skipped {len(data['invalid'])} invalid/private IPs{C.RESET}")
+
+    print_table(results)
+
+    # Export
+    if output_format and output_file:
+        if output_format == "csv":
+            export_csv(results, output_file)
+        elif output_format == "json":
+            export_json(results, output_file)
+    elif output_format == "csv":
+        export_csv(results, f"ignixip-bulk-{len(results)}.csv")
+    elif output_format == "json":
+        export_json(results, f"ignixip-bulk-{len(results)}.json")
+
+def cmd_self():
+    print(f"Detecting your IP...")
+    data = api_get("https://api.ipify.org?format=json")
+    if data and data.get("ip"):
+        ip = data["ip"]
+        print(f"Your IP: {C.BOLD}{ip}{C.RESET}")
+        result = lookup_single(ip)
+        print_single(result, verbose=True)
+    else:
+        print(f"{C.RED}Could not detect your IP{C.RESET}")
+
+def cmd_register(email):
+    print(f"Registering {email}...")
+    data = api_post(f"{TOOLS_API}/register", {"email": email})
+    if data.get("error"):
+        print(f"{C.RED}Error: {data['error']}{C.RESET}")
+        sys.exit(1)
+    if data.get("status") == "already_verified":
+        save_token(data["token"])
+        print(f"{C.GREEN}Already verified — token saved. You're ready for bulk lookups.{C.RESET}")
+    elif data.get("status") == "verify":
+        print(f"{C.GREEN}Verification email sent to {email}{C.RESET}")
+        print(f"Click the link in the email, then run: {C.BOLD}ignixip --verify{C.RESET}")
+        if data.get("dev_verify_url"):
+            print(f"{C.AMBER}Dev mode: {data['dev_verify_url']}{C.RESET}")
+    else:
+        print(f"Response: {data}")
+
+def cmd_verify():
+    token = load_token()
+    if token:
+        data = api_get(f"{TOOLS_API}/user/status", token)
+        if data.get("email"):
+            print(f"{C.GREEN}Verified as {data['email']}{C.RESET}")
+            print(f"  Lookups: {data.get('lookup_count', 0)} total")
+            print(f"  Bulk today: {data.get('bulk_count_today', 0)}/{data.get('daily_bulk_limit', 5)}")
+            return
+    print(f"{C.AMBER}Not verified yet. Check your email for the verification link.{C.RESET}")
+    print(f"After clicking the link, copy the token from the URL and run:")
+    print(f"  {C.BOLD}ignixip --set-token YOUR_TOKEN{C.RESET}")
+
+def cmd_set_token(token):
+    save_token(token)
+    data = api_get(f"{TOOLS_API}/user/status", token)
+    if data.get("email"):
+        print(f"{C.GREEN}Token saved — verified as {data['email']}{C.RESET}")
+    else:
+        print(f"{C.AMBER}Token saved but could not verify. It may be invalid or expired.{C.RESET}")
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ignixip",
+        description="IP intelligence from the command line — ignixip.com",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  ignixip 8.8.8.8                     Look up a single IP
+  ignixip 8.8.8.8 1.1.1.1            Look up multiple IPs
+  ignixip --bulk firewall.log         Bulk lookup from file
+  ignixip --bulk ips.txt -o csv       Bulk lookup, export CSV
+  ignixip --self                      Look up your own IP
+  ignixip --register you@email.com    Register for bulk lookups
+  ignixip --status                    Check account status
+"""
+    )
+    parser.add_argument("ips", nargs="*", help="IP addresses to look up")
+    parser.add_argument("--bulk", "-b", metavar="FILE", help="Bulk lookup from file (IPs extracted automatically)")
+    parser.add_argument("--output", "-o", choices=["csv", "json"], help="Export format for bulk results")
+    parser.add_argument("--output-file", "-f", metavar="FILE", help="Export filename")
+    parser.add_argument("--self", "-s", action="store_true", dest="self_lookup", help="Look up your own IP")
+    parser.add_argument("--register", "-r", metavar="EMAIL", help="Register email for bulk lookups")
+    parser.add_argument("--set-token", metavar="TOKEN", help="Set auth token manually")
+    parser.add_argument("--status", action="store_true", help="Check account status")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Show extra details")
+    parser.add_argument("--no-color", action="store_true", help="Disable coloured output")
+    parser.add_argument("--version", "-V", action="version", version=f"ignixip {__version__}")
+
+    args = parser.parse_args()
+
+    if args.no_color or not sys.stdout.isatty():
+        C.disable()
+
+    # Print banner
+    if sys.stdout.isatty():
+        print(f"{C.BLUE}{C.BOLD}ignixip{C.RESET} {C.DIM}v{__version__} — IP intelligence{C.RESET}")
+
+    if args.register:
+        cmd_register(args.register)
+    elif args.set_token:
+        cmd_set_token(args.set_token)
+    elif args.status:
+        cmd_verify()
+    elif args.self_lookup:
+        cmd_self()
+    elif args.bulk:
+        cmd_bulk(args.bulk, args.output, args.output_file)
+    elif args.ips:
+        cmd_lookup(args.ips, args.verbose)
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()
