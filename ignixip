@@ -100,15 +100,31 @@ def api_post(url, data, token=None):
         return {"error": str(e)}
 
 # ── IP validation ────────────────────────────────────────────────────────────
-def is_valid_ip(ip):
+def is_valid_ipv4(ip):
     return bool(re.match(r"^(\d{1,3}\.){3}\d{1,3}$", ip)) and all(0 <= int(p) <= 255 for p in ip.split("."))
 
+def is_valid_ipv6(ip):
+    import ipaddress
+    try:
+        ipaddress.IPv6Address(ip)
+        return True
+    except (ipaddress.AddressValueError, ValueError):
+        return False
+
+def is_valid_ip(ip):
+    return is_valid_ipv4(ip) or is_valid_ipv6(ip)
+
 def extract_ips(text):
-    matches = re.findall(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", text)
+    # IPv4
+    v4 = re.findall(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", text)
+    # IPv6 — common formats
+    v6 = re.findall(r"(?:^|[\s,;|])([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{0,4}){2,7})", text)
+    v6 = [m.strip() for m in v6]
     seen = set()
     valid = []
-    for ip in matches:
-        if ip not in seen and is_valid_ip(ip):
+    for ip in v4 + v6:
+        ip = ip.strip()
+        if ip and ip not in seen and is_valid_ip(ip):
             seen.add(ip)
             valid.append(ip)
     return valid
@@ -137,15 +153,22 @@ def lookup_single(ip):
     ))
 
     # DNSBL checks (quick — 6 lists)
-    reversed_ip = ".".join(ip.split(".")[::-1])
-    dnsbl_lists = [
-        ("Spamhaus ZEN", "zen.spamhaus.org"),
-        ("Barracuda", "b.barracudacentral.org"),
-        ("SpamCop", "bl.spamcop.net"),
-        ("SORBS", "spam.dnsbl.sorbs.net"),
-        ("UCEPROTECT", "dnsbl-1.uceprotect.net"),
-        ("NordSpam", "combined.nerd.dk"),
-    ]
+    # DNSBL checks
+    import ipaddress as _ipaddress
+    if is_valid_ipv6(ip):
+        full_hex = _ipaddress.IPv6Address(ip).exploded.replace(':', '')
+        reversed_ip = '.'.join(reversed(full_hex))
+        dnsbl_lists = [("Spamhaus ZEN IPv6", "zen.ipv6.combined.spamhaus.org")]
+    else:
+        reversed_ip = ".".join(ip.split(".")[::-1])
+        dnsbl_lists = [
+            ("Spamhaus ZEN", "zen.spamhaus.org"),
+            ("Barracuda", "b.barracudacentral.org"),
+            ("SpamCop", "bl.spamcop.net"),
+            ("SORBS", "spam.dnsbl.sorbs.net"),
+            ("UCEPROTECT", "dnsbl-1.uceprotect.net"),
+            ("NordSpam", "combined.nerd.dk"),
+        ]
     bl_count = 0
     bl_names = []
     for name, host in dnsbl_lists:
@@ -196,8 +219,9 @@ def print_single(r, verbose=False):
     bl_count = r.get("blacklist_count", 0)
     bl_names = r.get("blacklist_names", [])
     ip_type = "Hosting/DC" if r.get("is_hosting") else "Residential"
+    proto = "IPv6" if is_valid_ipv6(ip) else "IPv4"
 
-    print(f"\n{C.BOLD}{ip}{C.RESET}")
+    print(f"\n{C.BOLD}{ip}{C.RESET}  {C.DIM}({proto}){C.RESET}")
     print(f"  Risk:       {rc}{C.BOLD}{risk} ({score}){C.RESET}")
     print(f"  Location:   {city}, {country}" if city else f"  Location:   {country}")
     print(f"  Org:        {C.DIM}{org}{C.RESET}")
